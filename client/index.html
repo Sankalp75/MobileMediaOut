@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#0a0a0f">
+<title>MobileMediaOut — PC audio on this phone</title>
+<style>
+  body { background:#0a0a0f; color:#eee; font-family:system-ui,sans-serif; margin:0;
+         display:flex; align-items:center; justify-content:center; min-height:100dvh; }
+  .card { text-align:center; padding:2rem 1.5rem; max-width:340px; width:88%; }
+  .icon { font-size:3rem; } h1 { font-size:1.35rem; margin:.4rem 0 .2rem; }
+  p { color:#aaa; font-size:.9rem; }
+  input { width:10rem; text-align:center; font-size:1.4rem; letter-spacing:.35em;
+          padding:.6rem; border-radius:.7rem; border:1px solid #444;
+          background:#16161f; color:#eee; }
+  button { display:block; margin:1rem auto 0; padding:.8rem 2rem; font-size:1.05rem;
+           border:0; border-radius:999px; background:#7c5cff; color:#fff; cursor:pointer; }
+  button:disabled { opacity:.45; }
+  #err { color:#ff7a7a; min-height:1.2em; font-size:.85rem; }
+  #status { color:#8be89b; min-height:1.2em; font-size:.9rem; }
+  .hidden { display:none; }
+  label.vol { display:block; margin-top:1.2rem; color:#aaa; font-size:.9rem; }
+  input[type=range] { width:80%; letter-spacing:0; }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="icon">🔊</div>
+  <h1>MobileMediaOut</h1>
+  <p>Play this PC's audio on this phone's speaker — over WiFi, no Bluetooth.</p>
+
+  <div id="code-screen">
+    <input id="code" maxlength="6" inputmode="numeric" pattern="[0-9]*" placeholder="000000">
+    <button id="verify-btn">Connect</button>
+    <p id="err"></p>
+  </div>
+
+  <div id="player-screen" class="hidden">
+    <button id="toggle-btn">▶ Play PC audio here</button>
+    <label class="vol">Volume
+      <input type="range" id="vol" min="0" max="100" value="80">
+    </label>
+    <p id="status"></p>
+  </div>
+</div>
+
+<script>
+const RATE = 48000, PREBUFFER = 12, MAX_QUEUE = 60; // 20ms PCM chunks
+let ctx = null, gain = null, socket = null, queue = [], timer = null;
+let nextTime = 0, playing = false, on = false, wsPort = null;
+
+const $ = id => document.getElementById(id);
+const setStatus = t => $('status').textContent = t;
+
+async function verify() {
+  const code = $('code').value.trim();
+  $('err').textContent = '';
+  if (code.length !== 6) { $('err').textContent = 'Enter the 6-digit code'; return; }
+  try {
+    const r = await fetch('/api/verify/' + code);
+    const d = await r.json();
+    if (!r.ok || !d.valid) { $('err').textContent = d.error || 'Invalid code'; return; }
+    wsPort = d.wsPort;
+    $('code-screen').classList.add('hidden');
+    $('player-screen').classList.remove('hidden');
+  } catch { $('err').textContent = 'Connection failed — same WiFi?'; }
+}
+
+function schedule() {
+  if (!playing) {
+    if (queue.length < PREBUFFER) return;
+    playing = true; nextTime = ctx.currentTime + 0.05;
+  }
+  if (nextTime < ctx.currentTime) { queue.length = 0; playing = false; return; } // resync
+  while (queue.length && nextTime < ctx.currentTime + 0.3) {
+    const s = queue.shift(), frames = s.length / 2;
+    const buf = ctx.createBuffer(2, frames, RATE);
+    for (let ch = 0; ch < 2; ch++) {
+      const out = buf.getChannelData(ch);
+      for (let i = 0; i < frames; i++) out[i] = s[i * 2 + ch] / 32768;
+    }
+    const src = ctx.createBufferSource();
+    src.buffer = buf; src.connect(gain); src.start(nextTime);
+    nextTime += frames / RATE;
+  }
+}
+
+async function start() {
+  ctx = ctx || new (window.AudioContext || window.webkitAudioContext)(
+      { sampleRate: RATE, latencyHint: 'interactive' });
+  gain = gain || ctx.createGain();
+  gain.gain.value = $('vol').value / 100;
+  gain.connect(ctx.destination);
+  await ctx.resume();
+  const port = wsPort || parseInt(localStorage.getItem('wsPort')) ||
+               parseInt(location.port || '8000') + 1;
+  socket = new WebSocket(`ws://${location.hostname}:${port}/`);
+  socket.binaryType = 'arraybuffer';
+  socket.onmessage = e => {
+    if (typeof e.data === 'string') { setStatus('⚠️ ' + (JSON.parse(e.data).error || e.data)); return; }
+    queue.push(new Int16Array(e.data));
+    if (queue.length > MAX_QUEUE) queue.splice(0, queue.length - PREBUFFER);
+  };
+  socket.onopen = () => setStatus('Streaming PC audio…');
+  socket.onclose = () => { if (on) stop(); };
+  timer = setInterval(schedule, 50);
+  on = true;
+  $('toggle-btn').textContent = '⏹ Stop';
+}
+
+function stop() {
+  on = false; playing = false; queue = [];
+  clearInterval(timer); timer = null;
+  if (socket) { socket.close(); socket = null; }
+  if (ctx) ctx.suspend();
+  setStatus('Stopped');
+  $('toggle-btn').textContent = '▶ Play PC audio here';
+}
+
+$('verify-btn').addEventListener('click', verify);
+$('code').addEventListener('keypress', e => { if (e.key === 'Enter') verify(); });
+$('code').addEventListener('input', e => e.target.value = e.target.value.replace(/\D/g, '').slice(0, 6));
+$('toggle-btn').addEventListener('click', () => on ? stop() : start());
+$('vol').addEventListener('input', e => { if (gain) gain.gain.value = e.target.value / 100; });
+</script>
+</body>
+</html>
